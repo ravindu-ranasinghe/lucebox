@@ -18,6 +18,7 @@
 #include "../common/mmid_adaptive_k.h"
 #include "gemma4_internal.h"
 #include "common/ggml_graph_precision.h"
+#include "common/lora.h"
 #include "common/gpu_runtime_compat.h"
 #include "../common/kvflash_pager.h"
 #include "luce.h"
@@ -48,11 +49,15 @@ static ggml_tensor * gemma4_rms_norm_mul(ggml_context * ctx, ggml_tensor * x,
 // Dense GELU-gated FFN (layer 0 / lead dense layers).
 // Gemma4 uses GELU not SiLU: cur = down( gelu(gate(x)) * up(x) )
 static ggml_tensor * build_gemma4_dense_ffn(ggml_context * ctx, ggml_tensor * cur,
+                                              const Gemma4Weights & w,
                                               const Gemma4Layer & L) {
-    ggml_tensor * gate = ggml_mul_mat(ctx, L.ffn_gate, cur);
-    ggml_tensor * up   = ggml_mul_mat(ctx, L.ffn_up,   cur);
+    ggml_tensor * gate = lora_apply(ctx, w.lora.get(), L.ffn_gate, cur,
+                                    ggml_mul_mat(ctx, L.ffn_gate, cur));
+    ggml_tensor * up   = lora_apply(ctx, w.lora.get(), L.ffn_up, cur,
+                                    ggml_mul_mat(ctx, L.ffn_up,   cur));
     ggml_tensor * gu   = ggml_mul(ctx, ggml_gelu(ctx, gate), up);
-    return ggml_mul_mat(ctx, L.ffn_down, gu);
+    return lora_apply(ctx, w.lora.get(), L.ffn_down, gu,
+                      ggml_mul_mat(ctx, L.ffn_down, gu));
 }
 
 // MoE block: shared expert (GELU-gated) + routed experts (softmax gating).
@@ -67,10 +72,13 @@ static ggml_tensor * build_gemma4_moe_block(ggml_context * ctx, ggml_tensor * at
     const int n_embd   = w.n_embd;
 
     // ---- Shared expert (GELU-gated MLP) ----
-    ggml_tensor * sh_gate = ggml_mul_mat(ctx, L.ffn_gate, cur_normed);
-    ggml_tensor * sh_up   = ggml_mul_mat(ctx, L.ffn_up,   cur_normed);
+    ggml_tensor * sh_gate = lora_apply(ctx, w.lora.get(), L.ffn_gate, cur_normed,
+                                       ggml_mul_mat(ctx, L.ffn_gate, cur_normed));
+    ggml_tensor * sh_up   = lora_apply(ctx, w.lora.get(), L.ffn_up, cur_normed,
+                                       ggml_mul_mat(ctx, L.ffn_up,   cur_normed));
     ggml_tensor * sh_gu   = ggml_mul(ctx, ggml_gelu(ctx, sh_gate), sh_up);
-    ggml_tensor * shared  = ggml_mul_mat(ctx, L.ffn_down, sh_gu);
+    ggml_tensor * shared  = lora_apply(ctx, w.lora.get(), L.ffn_down, sh_gu,
+                                       ggml_mul_mat(ctx, L.ffn_down, sh_gu));
 
     if (L.ffn_post_norm_1) {
         shared = gemma4_rms_norm_mul(ctx, shared, L.ffn_post_norm_1, w.norm_eps);
@@ -94,7 +102,8 @@ static ggml_tensor * build_gemma4_moe_block(ggml_context * ctx, ggml_tensor * at
     if (L.ffn_gate_inp_s) {
         router_in = ggml_mul(ctx, router_in, L.ffn_gate_inp_s);
     }
-    ggml_tensor * logits = ggml_mul_mat(ctx, L.ffn_gate_inp, router_in); // [n_expert, n_tokens]
+    ggml_tensor * logits = lora_apply(ctx, w.lora.get(), L.ffn_gate_inp, router_in,
+                                      ggml_mul_mat(ctx, L.ffn_gate_inp, router_in)); // [n_expert, n_tokens]
 
     // Softmax over experts
     ggml_tensor * probs = ggml_soft_max(ctx, logits);
@@ -160,7 +169,8 @@ static ggml_tensor * build_gemma4_attn_block(
     const bool has_kv    = gemma4_has_kv(w, il);
 
     // Q projection (all layers have Q)
-    ggml_tensor * Qcur = ggml_mul_mat(ctx, L.wq, cur);
+    ggml_tensor * Qcur = lora_apply(ctx, w.lora.get(), L.wq, cur,
+                                    ggml_mul_mat(ctx, L.wq, cur));
     Qcur = ggml_reshape_3d(ctx, Qcur, head_dim, n_head, n_tokens);
 
     // Q RMSNorm per head
@@ -184,8 +194,11 @@ static ggml_tensor * build_gemma4_attn_block(
 
     if (has_kv) {
         // K/V projection + norm + RoPE + write to cache
-        ggml_tensor * Kcur = ggml_mul_mat(ctx, L.wk, cur);
-        ggml_tensor * Vcur = L.wv ? ggml_mul_mat(ctx, L.wv, cur) : Kcur;
+        ggml_tensor * Kcur = lora_apply(ctx, w.lora.get(), L.wk, cur,
+                                        ggml_mul_mat(ctx, L.wk, cur));
+        ggml_tensor * Vcur = L.wv
+            ? lora_apply(ctx, w.lora.get(), L.wv, cur, ggml_mul_mat(ctx, L.wv, cur))
+            : Kcur;
 
         Kcur = ggml_reshape_3d(ctx, Kcur, head_dim, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx, Vcur, head_dim, n_head_kv, n_tokens);
@@ -278,7 +291,7 @@ static ggml_tensor * build_gemma4_attn_block(
 
     // Reshape to [q_dim, n_tokens] and output projection
     attn = ggml_reshape_2d(ctx, attn, q_dim, n_tokens);
-    return ggml_mul_mat(ctx, L.wo, attn);
+    return lora_apply(ctx, w.lora.get(), L.wo, attn, ggml_mul_mat(ctx, L.wo, attn));
 }
 
 // Build one layer of the gemma4 graph.
@@ -327,7 +340,7 @@ static ggml_tensor * build_gemma4_layer(
     } else {
         // Dense FFN
         cur = gemma4_rms_norm_mul(ctx, attn_out, L.ffn_norm, w.norm_eps);
-        cur = build_gemma4_dense_ffn(ctx, cur, L);
+        cur = build_gemma4_dense_ffn(ctx, cur, w, L);
     }
 
     // FFN post-norm (applies to both dense and MoE paths)
@@ -342,12 +355,14 @@ static ggml_tensor * build_gemma4_layer(
     if (per_layer_input && L.per_layer_inp_gate && L.per_layer_proj) {
         ggml_tensor * pe_in = cur;
         // Gate: cur -> [n_embd_per_layer, n_tokens]
-        ggml_tensor * gate = ggml_mul_mat(ctx, L.per_layer_inp_gate, cur);
+        ggml_tensor * gate = lora_apply(ctx, w.lora.get(), L.per_layer_inp_gate, cur,
+                                        ggml_mul_mat(ctx, L.per_layer_inp_gate, cur));
         gate = ggml_gelu(ctx, gate);
         // Element-wise mul with per-layer input
         gate = ggml_mul(ctx, gate, per_layer_input);
         // Project back: [n_embd_per_layer, n_tokens] -> [n_embd, n_tokens]
-        ggml_tensor * proj = ggml_mul_mat(ctx, L.per_layer_proj, gate);
+        ggml_tensor * proj = lora_apply(ctx, w.lora.get(), L.per_layer_proj, gate,
+                                        ggml_mul_mat(ctx, L.per_layer_proj, gate));
         if (L.per_layer_post_norm) {
             proj = gemma4_rms_norm_mul(ctx, proj, L.per_layer_post_norm, w.norm_eps);
         }
@@ -570,7 +585,7 @@ bool compute_gemma4_split_projection(
         ctx, act, w.n_embd, n_tokens, act->nb[1],
         (size_t)token_offset * act->nb[1]);
     ggml_tensor * cur = gemma4_rms_norm_mul(ctx, act_view, w.out_norm, w.norm_eps);
-    cur = ggml_mul_mat(ctx, w.output, cur);
+    cur = lora_apply(ctx, w.lora.get(), w.output, cur, ggml_mul_mat(ctx, w.output, cur));
     if (w.final_logit_softcap > 0.0f) {
         cur = ggml_scale(ctx, cur, 1.0f / w.final_logit_softcap);
         cur = ggml_tanh(ctx, cur);
@@ -645,7 +660,9 @@ bool gemma4_step(
     // land at identical addresses every step, so the ggml-cuda CUDA-graph
     // cache (keyed on nodes[0], memcmps node properties) can replay the
     // captured graph instead of re-launching every kernel per token.
-    const size_t arena_size = ggml_tensor_overhead() * 16384 + ggml_graph_overhead() + 16 * 1024 * 1024;
+    const size_t lora_extra = w.lora ? w.lora->total_pairs() * 4 : 0;
+    const size_t n_nodes = 16384 + lora_extra;
+    const size_t arena_size = ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false) + 16 * 1024 * 1024;
     static thread_local std::vector<uint8_t> g_arena;
     if (g_arena.size() < arena_size) g_arena.resize(arena_size);
     ggml_init_params ip{};
@@ -653,7 +670,7 @@ bool gemma4_step(
     ip.mem_buffer = g_arena.data();
     ip.no_alloc = true;
     ggml_context * ctx = ggml_init(ip);
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16384, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, n_nodes, false);
 
     // Input tensors
     ggml_tensor * ie = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.n_embd, n_tokens);
@@ -719,7 +736,8 @@ bool gemma4_step(
 
         // 2. Project main embedding through per_layer_model_proj
         //    mul_mat(per_layer_model_proj[n_embd, D*L], ie[n_embd, n_tokens]) → [D*L, n_tokens]
-        ggml_tensor * proj = ggml_mul_mat(ctx, w.per_layer_model_proj, ie);
+        ggml_tensor * proj = lora_apply(ctx, w.lora.get(), w.per_layer_model_proj, ie,
+                                        ggml_mul_mat(ctx, w.per_layer_model_proj, ie));
         proj = ggml_scale(ctx, proj, 1.0f / std::sqrt((float)w.n_embd));
         proj = ggml_reshape_3d(ctx, proj, D, L, n_tokens);  // [D, L, n_tokens]
 
@@ -770,7 +788,7 @@ bool gemma4_step(
     }
 
     // lm_head
-    cur = ggml_mul_mat(ctx, w.output, cur);  // [n_vocab, 1]
+    cur = lora_apply(ctx, w.lora.get(), w.output, cur, ggml_mul_mat(ctx, w.output, cur));  // [n_vocab, 1]
 
     // Logit softcapping
     if (w.final_logit_softcap > 0.0f) {
@@ -906,11 +924,13 @@ bool gemma4_verify_batch(
                              "mutually exclusive\n");
         return false;
     }
+    const size_t lora_extra = w.lora ? w.lora->total_pairs() * 4 : 0;
+    const size_t n_nodes = 16384 + lora_extra;
     ggml_init_params ip{};
-    ip.mem_size = ggml_tensor_overhead() * 16384 + ggml_graph_overhead() + 16 * 1024 * 1024;
+    ip.mem_size = ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false) + 16 * 1024 * 1024;
     ip.no_alloc = true;
     ggml_context * ctx = ggml_init(ip);
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16384, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, n_nodes, false);
 
     // Input tensors
     ggml_tensor * ie = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.n_embd, n_tokens);
@@ -967,7 +987,8 @@ bool gemma4_verify_batch(
         ggml_tensor * inp_pl = ggml_get_rows(ctx, w.per_layer_tok_embd, tok_ids);
         inp_pl = ggml_reshape_3d(ctx, inp_pl, D, L, n_tokens);
         inp_pl = ggml_scale(ctx, inp_pl, std::sqrt((float)D));
-        ggml_tensor * proj = ggml_mul_mat(ctx, w.per_layer_model_proj, ie);
+        ggml_tensor * proj = lora_apply(ctx, w.lora.get(), w.per_layer_model_proj, ie,
+                                        ggml_mul_mat(ctx, w.per_layer_model_proj, ie));
         proj = ggml_scale(ctx, proj, 1.0f / std::sqrt((float)w.n_embd));
         proj = ggml_reshape_3d(ctx, proj, D, L, n_tokens);
         proj = ggml_rms_norm(ctx, rms_norm_input_f32(ctx, proj), w.norm_eps);
@@ -1001,7 +1022,7 @@ bool gemma4_verify_batch(
     cur = gemma4_rms_norm_mul(ctx, cur, w.out_norm, w.norm_eps);
 
     // lm_head for ALL tokens (no slicing)
-    cur = ggml_mul_mat(ctx, w.output, cur);  // [n_vocab, n_tokens]
+    cur = lora_apply(ctx, w.lora.get(), w.output, cur, ggml_mul_mat(ctx, w.output, cur));  // [n_vocab, n_tokens]
 
     // Logit softcapping
     if (w.final_logit_softcap > 0.0f) {
@@ -1100,11 +1121,16 @@ bool gemma4_project_hidden(
     int                     n_tokens,
     std::vector<int32_t> &  out_tokens)
 {
+    const int proj_graph_cap =
+        GGML_DEFAULT_GRAPH_SIZE + lora_extra_graph_nodes_for(w.lora.get(), w.output);
     ggml_init_params ip{};
-    ip.mem_size = ggml_tensor_overhead() * 64 + ggml_graph_overhead() + 1024 * 1024;
+    ip.mem_size = ggml_tensor_overhead() * 64 +
+                  lora_extra_meta_bytes_for(w.lora.get(), w.output) +
+                  ggml_graph_overhead_custom((size_t)proj_graph_cap, false) +
+                  1024 * 1024;
     ip.no_alloc = true;
     ggml_context * ctx = ggml_init(ip);
-    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, (size_t)proj_graph_cap, false);
 
     // Input: hidden states [n_embd, n_tokens]
     // NOTE: The DFlash draft model already applies its own final RMSNorm,
@@ -1113,7 +1139,8 @@ bool gemma4_project_hidden(
     ggml_set_input(inp);
 
     // lm_head (skip out_norm — draft already normalized)
-    ggml_tensor * cur = ggml_mul_mat(ctx, w.output, inp);  // [n_vocab, n_tokens]
+    ggml_tensor * cur = lora_apply(ctx, w.lora.get(), w.output, inp,
+                                   ggml_mul_mat(ctx, w.output, inp));  // [n_vocab, n_tokens]
 
     // Logit softcapping
     if (w.final_logit_softcap > 0.0f) {
@@ -1270,11 +1297,17 @@ bool gemma4_prefill_bsa(
         }
 
         // Build a graph to compute per-layer embeddings.
+        const int pl_graph_cap =
+            GGML_DEFAULT_GRAPH_SIZE +
+            lora_extra_graph_nodes_for(w.lora.get(), w.per_layer_model_proj);
         ggml_init_params ip{};
-        ip.mem_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead() + 1024 * 1024;
+        ip.mem_size = ggml_tensor_overhead() * 32 +
+                      lora_extra_meta_bytes_for(w.lora.get(), w.per_layer_model_proj) +
+                      ggml_graph_overhead_custom((size_t)pl_graph_cap, false) +
+                      1024 * 1024;
         ip.no_alloc = true;
         ggml_context * ctx = ggml_init(ip);
-        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, (size_t)pl_graph_cap, false);
 
         ggml_tensor * tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S);
         ggml_set_input(tok);
@@ -1287,7 +1320,8 @@ bool gemma4_prefill_bsa(
         inp_pl = ggml_scale(ctx, inp_pl, std::sqrt((float)D_pl));
 
         // Project main embedding: mul_mat(per_layer_model_proj, h_in)
-        ggml_tensor * proj = ggml_mul_mat(ctx, w.per_layer_model_proj, h_in);
+        ggml_tensor * proj = lora_apply(ctx, w.lora.get(), w.per_layer_model_proj, h_in,
+                                        ggml_mul_mat(ctx, w.per_layer_model_proj, h_in));
         proj = ggml_scale(ctx, proj, 1.0f / std::sqrt((float)hidden));
         proj = ggml_reshape_3d(ctx, proj, D_pl, L_pl, S);
 
@@ -1359,14 +1393,23 @@ bool gemma4_prefill_bsa(
         for (int cs = 0; cs < S; cs += CHUNK) {
             const int cl = std::min(CHUNK, S - cs);
 
+            const int extra_a_nodes =
+                lora_extra_graph_nodes_for(w.lora.get(), L.wq) +
+                (has_kv ? lora_extra_graph_nodes_for(w.lora.get(), L.wk) +
+                          lora_extra_graph_nodes_for(w.lora.get(), L.wv) : 0);
+            const size_t extra_a_meta =
+                lora_extra_meta_bytes_for(w.lora.get(), L.wq) +
+                (has_kv ? lora_extra_meta_bytes_for(w.lora.get(), L.wk) +
+                          lora_extra_meta_bytes_for(w.lora.get(), L.wv) : 0);
+            const int gA_cap = 512 + extra_a_nodes;
             ggml_init_params ipA{};
-            ipA.mem_size = ggml_tensor_overhead() * 64
-                           + ggml_graph_overhead_custom(512, false)
+            ipA.mem_size = ggml_tensor_overhead() * 64 + extra_a_meta
+                           + ggml_graph_overhead_custom((size_t)gA_cap, false)
                            + 128 * 1024;
             ipA.no_alloc = true;
             ggml_context * gA = ggml_init(ipA);
             if (!gA) { std::fprintf(stderr, "[gemma4-bsa] graph A init failed\n"); ggml_gallocr_free(galloc); cleanup_all(); g4_free_pers(per_layer_buf); return false; }
-            ggml_cgraph * gfA = ggml_new_graph_custom(gA, 512, false);
+            ggml_cgraph * gfA = ggml_new_graph_custom(gA, (size_t)gA_cap, false);
 
             // View into hidden_buf for this chunk.
             const size_t h_esz = sizeof(float);
@@ -1384,7 +1427,8 @@ bool gemma4_prefill_bsa(
             h_norm = ggml_mul(gA, h_norm, L.attn_norm);
 
             // Q projection + norm + RoPE.
-            ggml_tensor * Q = ggml_mul_mat(gA, L.wq, h_norm);
+            ggml_tensor * Q = lora_apply(gA, w.lora.get(), L.wq, h_norm,
+                                         ggml_mul_mat(gA, L.wq, h_norm));
             Q = ggml_reshape_3d(gA, Q, D, n_head, cl);
             if (L.q_norm) {
                 Q = gemma4_rms_norm_mul(gA, Q, L.q_norm, eps);
@@ -1403,8 +1447,9 @@ bool gemma4_prefill_bsa(
 
             if (has_kv) {
                 // K projection + norm + RoPE.
-                ggml_tensor * K = ggml_mul_mat(gA, L.wk, h_norm);
-                K = ggml_reshape_3d(gA, K, D, Hk, cl);
+                ggml_tensor * K_proj = lora_apply(gA, w.lora.get(), L.wk, h_norm,
+                                                  ggml_mul_mat(gA, L.wk, h_norm));
+                ggml_tensor * K = ggml_reshape_3d(gA, K_proj, D, Hk, cl);
                 if (L.k_norm) {
                     K = gemma4_rms_norm_mul(gA, K, L.k_norm, eps);
                 }
@@ -1414,8 +1459,9 @@ bool gemma4_prefill_bsa(
                 K = ggml_reshape_2d(gA, K, kv_dim, cl);
 
                 // V projection + RMSNorm (Gemma4 specific).
-                ggml_tensor * V = L.wv ? ggml_mul_mat(gA, L.wv, h_norm)
-                                       : ggml_mul_mat(gA, L.wk, h_norm);
+                ggml_tensor * V = L.wv
+                    ? lora_apply(gA, w.lora.get(), L.wv, h_norm, ggml_mul_mat(gA, L.wv, h_norm))
+                    : K_proj;
                 V = ggml_reshape_3d(gA, V, D, Hk, cl);
                 V = ggml_rms_norm(gA, rms_norm_input_f32(gA, V), eps);
                 V = ggml_reshape_2d(gA, V, kv_dim, cl);
@@ -1653,14 +1699,31 @@ bool gemma4_prefill_bsa(
         for (int cs = 0; cs < S; cs += CHUNK) {
             const int cl = std::min(CHUNK, S - cs);
 
+            const int extra_b_nodes =
+                lora_extra_graph_nodes_for(w.lora.get(), L.wo) +
+                lora_extra_graph_nodes_for(w.lora.get(), L.ffn_gate) +
+                lora_extra_graph_nodes_for(w.lora.get(), L.ffn_up) +
+                lora_extra_graph_nodes_for(w.lora.get(), L.ffn_down) +
+                lora_extra_graph_nodes_for(w.lora.get(), L.ffn_gate_inp) +
+                lora_extra_graph_nodes_for(w.lora.get(), L.per_layer_inp_gate) +
+                lora_extra_graph_nodes_for(w.lora.get(), L.per_layer_proj);
+            const size_t extra_b_meta =
+                lora_extra_meta_bytes_for(w.lora.get(), L.wo) +
+                lora_extra_meta_bytes_for(w.lora.get(), L.ffn_gate) +
+                lora_extra_meta_bytes_for(w.lora.get(), L.ffn_up) +
+                lora_extra_meta_bytes_for(w.lora.get(), L.ffn_down) +
+                lora_extra_meta_bytes_for(w.lora.get(), L.ffn_gate_inp) +
+                lora_extra_meta_bytes_for(w.lora.get(), L.per_layer_inp_gate) +
+                lora_extra_meta_bytes_for(w.lora.get(), L.per_layer_proj);
+            const int gB_cap = 1024 + extra_b_nodes;
             ggml_init_params ipB{};
-            ipB.mem_size = ggml_tensor_overhead() * 128
-                          + ggml_graph_overhead_custom(1024, false)
+            ipB.mem_size = ggml_tensor_overhead() * 128 + extra_b_meta
+                          + ggml_graph_overhead_custom((size_t)gB_cap, false)
                           + 2 * 1024 * 1024;
             ipB.no_alloc = true;
             ggml_context * gB = ggml_init(ipB);
             if (!gB) { std::fprintf(stderr, "[gemma4-bsa] graph B init failed\n"); ggml_gallocr_free(galloc); cleanup_all(); g4_free_pers(per_layer_buf); return false; }
-            ggml_cgraph * gfB = ggml_new_graph_custom(gB, 1024, false);
+            ggml_cgraph * gfB = ggml_new_graph_custom(gB, (size_t)gB_cap, false);
 
             const size_t h_esz = sizeof(float);
             const size_t a_esz = ggml_type_size(half_type);
@@ -1676,7 +1739,8 @@ bool gemma4_prefill_bsa(
                                               (size_t)cs * a_esz * max_q_dim);
 
             // o_proj: [q_dim, n_embd] × [q_dim, cl] → [n_embd, cl]
-            ggml_tensor * cur = ggml_mul_mat(gB, L.wo, a_in);
+            ggml_tensor * cur = lora_apply(gB, w.lora.get(), L.wo, a_in,
+                                           ggml_mul_mat(gB, L.wo, a_in));
 
             // Post-attn norm.
             if (L.attn_post_norm) {
@@ -1694,7 +1758,7 @@ bool gemma4_prefill_bsa(
                 ffn_out = build_gemma4_moe_block(gB, attn_res, normed, w, L, cl);
             } else {
                 cur = gemma4_rms_norm_mul(gB, attn_res, L.ffn_norm, eps);
-                ffn_out = build_gemma4_dense_ffn(gB, cur, L);
+                ffn_out = build_gemma4_dense_ffn(gB, cur, w, L);
             }
 
             // FFN post-norm.
@@ -1714,10 +1778,12 @@ bool gemma4_prefill_bsa(
                     D_pl * sizeof(float),
                     ((size_t)il * S + cs) * D_pl * sizeof(float));
 
-                ggml_tensor * gate = ggml_mul_mat(gB, L.per_layer_inp_gate, cur);
+                ggml_tensor * gate = lora_apply(gB, w.lora.get(), L.per_layer_inp_gate, cur,
+                                                ggml_mul_mat(gB, L.per_layer_inp_gate, cur));
                 gate = ggml_gelu(gB, gate);
                 gate = ggml_mul(gB, gate, pl_slice);
-                ggml_tensor * proj = ggml_mul_mat(gB, L.per_layer_proj, gate);
+                ggml_tensor * proj = lora_apply(gB, w.lora.get(), L.per_layer_proj, gate,
+                                                ggml_mul_mat(gB, L.per_layer_proj, gate));
                 if (L.per_layer_post_norm) {
                     proj = gemma4_rms_norm_mul(gB, proj, L.per_layer_post_norm, eps);
                 }
@@ -1809,11 +1875,16 @@ bool gemma4_prefill_bsa(
 
     // ── Final norm + logits (last token only) ──
     {
+        const int gF_cap =
+            GGML_DEFAULT_GRAPH_SIZE + lora_extra_graph_nodes_for(w.lora.get(), w.output);
         ggml_init_params ipF{};
-        ipF.mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 1024 * 1024;
+        ipF.mem_size = ggml_tensor_overhead() * 16 +
+                       lora_extra_meta_bytes_for(w.lora.get(), w.output) +
+                       ggml_graph_overhead_custom((size_t)gF_cap, false) +
+                       1024 * 1024;
         ipF.no_alloc = true;
         ggml_context * gF = ggml_init(ipF);
-        ggml_cgraph * gfF = ggml_new_graph(gF);
+        ggml_cgraph * gfF = ggml_new_graph_custom(gF, (size_t)gF_cap, false);
 
         // View last token of hidden_buf.
         ggml_tensor * h_last = ggml_view_2d(gF, hidden_buf.t, hidden, 1,
@@ -1824,7 +1895,8 @@ bool gemma4_prefill_bsa(
         ggml_tensor * normed = gemma4_rms_norm_mul(gF, h_last, w.out_norm, eps);
 
         // lm_head.
-        ggml_tensor * logits = ggml_mul_mat(gF, w.output, normed);
+        ggml_tensor * logits = lora_apply(gF, w.lora.get(), w.output, normed,
+                                          ggml_mul_mat(gF, w.output, normed));
 
         // Softcapping.
         if (w.final_logit_softcap > 0.0f) {

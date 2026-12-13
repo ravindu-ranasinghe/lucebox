@@ -931,6 +931,66 @@ void test_feature_gate_ple_requires_qwen4exp() {
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
 }
 
+void test_feature_gate_lora_by_architecture_and_placement() {
+    CHECK(arch_supports_lora("qwen35", false));
+    CHECK(!arch_supports_lora("qwen35", true));
+    CHECK(arch_supports_lora("qwen35moe", false));
+    CHECK(arch_supports_lora("qwen3", false));
+    CHECK(arch_supports_lora("gemma4", false));
+    CHECK(!arch_supports_lora("gemma4", true));
+    CHECK(!arch_supports_lora("qwen4exp", false));
+    CHECK(!arch_supports_lora("deepseek4", false));
+    CHECK(!arch_supports_lora("deepseek41", false));
+    CHECK(!arch_supports_lora("inkling2", false));
+    CHECK(!arch_supports_lora("inkling2_loop", false));
+    CHECK(!arch_supports_lora("laguna", false));
+    CHECK(!arch_supports_lora("bailingmoe3", false));
+
+    BackendArgs args;
+    args.model_path = "/nonexistent/model.gguf";
+    args.loras.push_back(LoraAdapterSpec{"/nonexistent/adapter.gguf", 0.75f});
+
+    for (const char * ok_arch : {"qwen35", "qwen35moe", "qwen3", "gemma4"}) {
+        CHECK(gate_result(args, ok_arch, PlacementBackend::Hip).empty());
+        CHECK(gate_result(args, ok_arch, PlacementBackend::Cuda).empty());
+    }
+
+    for (const char * bad_arch : {"qwen4exp", "deepseek4", "deepseek41",
+                                  "inkling2", "inkling2_loop", "laguna", "bailingmoe3"}) {
+        const std::string err = gate_result(args, bad_arch, PlacementBackend::Hip);
+        CHECK(!err.empty());
+        CHECK(err.find("--lora is not supported") != std::string::npos);
+    }
+
+    // Layer-split placement is rejected on otherwise supported arches.
+    BackendArgs split = args;
+    split.device.split_mode = TargetSplitMode::Layer;
+    split.device.layer_split_gpus = {0, 1};
+    split.device.layer_split_backends = {PlacementBackend::Hip, PlacementBackend::Hip};
+    CHECK(gate_result(split, "qwen35", PlacementBackend::Hip).find("single local device") !=
+          std::string::npos);
+    CHECK(gate_result(split, "gemma4", PlacementBackend::Hip).find("single local device") !=
+          std::string::npos);
+
+    // Tensor-parallel placement is rejected.
+    BackendArgs tp = args;
+    tp.device.backend = PlacementBackend::Cuda;
+    tp.device.split_mode = TargetSplitMode::Tensor;
+    tp.device.layer_split_gpus = {0, 1};
+    tp.device.layer_split_backends = {PlacementBackend::Cuda, PlacementBackend::Cuda};
+    CHECK(gate_result(tp, "qwen35", PlacementBackend::Cuda).find("single local device") !=
+          std::string::npos);
+
+    // Empty path and non-finite scale are rejected.
+    BackendArgs empty_path = args;
+    empty_path.loras[0].path.clear();
+    CHECK(!gate_result(empty_path, "qwen35", PlacementBackend::Hip).empty());
+
+    BackendArgs nan_scale = args;
+    nan_scale.loras[0].scale = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!gate_result(nan_scale, "qwen35", PlacementBackend::Hip).empty());
+}
+
 };
 }  // namespace
 
@@ -965,4 +1025,5 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_feature_gate_kvflash_requires_reading_arch();
     test_inkling2_hip_only_and_verify_width();
     test_feature_gate_ple_requires_qwen4exp();
+    test_feature_gate_lora_by_architecture_and_placement();
 }

@@ -606,7 +606,8 @@ bool Qwen35BatchEngine::prepare_chain_drafts(
     if (!dflash2_select_chains_batched_device(
             dflash2_selector_cache_, dw, b_.draft_backend_, b_.w_.output,
             draft_real_hidden_scratch_, draft_width,
-            draft_real_roots_scratch_, draft_proposals_scratch_) ||
+            draft_real_roots_scratch_, draft_proposals_scratch_,
+            b_.w_.lora.get()) ||
         draft_proposals_scratch_.size() != draft_lanes_scratch_.size()) {
         reset_lanes();
         return false;

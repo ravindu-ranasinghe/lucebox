@@ -35,6 +35,7 @@
 #include "json_schema_grammar.h"
 #include "pin_friendly_prompt.h"
 #include "common/kv_rotation.h"
+#include "common/lora.h"
 #include "common/sha1.h"
 #include "pflash/pflash_drafter.h"
 #include "pflash/pflash_selection.h"
@@ -1481,6 +1482,13 @@ json build_props_body(const ServerConfig & config,
             // string when no draft model is loaded.
             {"target_device",   config.target_device},
             {"draft_device",    config.draft_device.empty() ? json(nullptr) : json(config.draft_device)},
+            {"loras", [&]() {
+                json arr = json::array();
+                for (const LoraAdapterSpec & spec : config.loras) {
+                    arr.push_back({{"path", spec.path}, {"scale", spec.scale}});
+                }
+                return arr;
+            }()},
         }},
         {"reasoning", {
             {"supported",         reasoning_supported},
@@ -1718,6 +1726,25 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
     if (!cfg.ple_path.empty()) {
         append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
+    if (!cfg.loras.empty()) {
+        static constexpr char kLoraTag[] = "lora-v2";
+        buf.insert(buf.end(), std::begin(kLoraTag), std::end(kLoraTag));
+        for (const LoraAdapterSpec & spec : cfg.loras) {
+            uint8_t lora_digest[20] = {};
+            std::string sha_err;
+            if (luce::common::compute_lora_file_sha1(spec.path, lora_digest, sha_err)) {
+                buf.insert(buf.end(), std::begin(lora_digest), std::end(lora_digest));
+            } else {
+                append_file_identity(buf, spec.path, /*content=*/true);
+            }
+            uint32_t scale_bits = 0;
+            static_assert(sizeof(scale_bits) == sizeof(spec.scale));
+            std::memcpy(&scale_bits, &spec.scale, sizeof(scale_bits));
+            buf.insert(buf.end(),
+                       reinterpret_cast<const uint8_t *>(&scale_bits),
+                       reinterpret_cast<const uint8_t *>(&scale_bits) + sizeof(scale_bits));
+        }
     }
 
     uint8_t digest[20];

@@ -3,6 +3,7 @@
 #include "backend_factory.h"
 #include "backend_plan_internal.h"
 #include "gguf_inspect.h"
+#include "lora.h"
 #include "model_capabilities.h"
 
 #include "qwen35_backend.h"
@@ -56,6 +57,7 @@ LUCE_ARCH_FIELD_TRAIT(has_draft_swa,         draft_swa_window);
 LUCE_ARCH_FIELD_TRAIT(has_ddtree_mode,       ddtree_mode);
 LUCE_ARCH_FIELD_TRAIT(has_max_verify_tokens, max_verify_tokens);
 LUCE_ARCH_FIELD_TRAIT(has_paged_attention,   paged_attention);
+LUCE_ARCH_FIELD_TRAIT(has_loras,             loras);
 
 #undef LUCE_ARCH_FIELD_TRAIT
 
@@ -94,7 +96,8 @@ constexpr bool layer_split_carries(FeatureSupport support) {
     LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_ddtree,       ddtree);       \
     LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_verify_width, verify_width); \
     LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_fa_window,    fa_window);    \
-    LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_draft_swa,    draft_swa)
+    LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_draft_swa,    draft_swa);    \
+    LUCE_CHECK_ARCH_OPTION(arch_name, Mono, Split, has_loras,        lora)
 
 LUCE_CHECK_ARCH("qwen35",    Qwen35Config,          Qwen35LayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("qwen35moe", Qwen35Config,          NoLayerSplitConfig);
@@ -204,6 +207,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.target_path        = model.path;
         cfg.draft_path         = speculation.draft_path;
         cfg.mmproj_path        = model.mmproj_path.value_or("");
+        cfg.loras              = model.loras;
         cfg.device             = placement.target;
         cfg.draft_gpu          = placement.draft.gpu;
         cfg.remote_draft       = placement.remote_draft;
@@ -241,6 +245,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         Qwen35Config cfg;
         cfg.target_path        = model.path;
         cfg.draft_path         = speculation.draft_path;
+        cfg.loras              = model.loras;
         cfg.device             = placement.target;
         cfg.draft_gpu          = placement.draft.gpu;
         cfg.stream_fd          = execution.stream_fd;
@@ -367,6 +372,7 @@ std::unique_ptr<ModelBackend> construct_backend(
     } else if (arch == "qwen3") {
         Qwen3BackendConfig qcfg;
         qcfg.model_path = model.path;
+        qcfg.loras      = model.loras;
         qcfg.device     = placement.target;
         qcfg.stream_fd  = execution.stream_fd;
         qcfg.chunk      = execution.chunk;
@@ -400,6 +406,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         Gemma4BackendConfig gcfg;
         gcfg.model_path    = model.path;
         gcfg.draft_path    = speculation.draft_path;
+        gcfg.loras         = model.loras;
         gcfg.draft_gpu     = placement.draft.gpu;
         gcfg.draft_ctx_max = cache.draft_ctx_max;
         gcfg.device        = placement.target;
@@ -492,11 +499,23 @@ BackendPreparation prepare_backend(
     }
 
     GgufModelInfo model = inspect_gguf_model_info(args.model_path.c_str());
-    return detail::BackendPlanBuilder::resolve(
+    BackendPreparation prep = detail::BackendPlanBuilder::resolve(
         std::move(args),
         std::move(admission),
         std::move(model),
         compiled_placement_backend());
+    if (auto * plan = std::get_if<BackendPlan>(&prep)) {
+        for (const LoraAdapterSpec & spec : plan->model().loras) {
+            std::string lora_err;
+            if (!validate_lora_adapter_for_arch(spec, plan->arch(), lora_err)) {
+                return BackendPreparationFailure{
+                    BackendPreparationError::FeatureCompatibility,
+                    std::move(lora_err),
+                    plan->warnings()};
+            }
+        }
+    }
+    return prep;
 }
 
 std::unique_ptr<ModelBackend> create_backend(const BackendPlan & plan) {

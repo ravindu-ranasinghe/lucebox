@@ -6,11 +6,13 @@
 // After all layers, out_norm + lm_head produces logits for the last token.
 
 #include "qwen3_backend.h"
+#include "internal.h"
 #include "pflash/pflash_drafter.h"
 #include "pflash/pflash_window.h"
 #include "luce.h"
 #include "common/sampler.h"
 #include "common/io_utils.h"
+#include "common/lora.h"
 
 #include "ggml-cuda.h"
 #include "ggml-alloc.h"
@@ -96,6 +98,11 @@ bool Qwen3Backend::init() {
         std::fprintf(stderr, "[qwen3] model load failed: %s\n", luce_last_error());
         return false;
     }
+    if (!load_loras(w_)) {
+        std::fprintf(stderr, "[qwen3] lora load failed: %s\n", luce_last_error());
+        free_qwen3_model(w_);
+        return false;
+    }
     std::printf("[qwen3] loaded %s (%d layers, hidden=%d, vocab=%d)\n",
                 cfg_.model_path.c_str(), w_.n_layer, w_.n_embd, w_.n_vocab);
 
@@ -123,12 +130,31 @@ void Qwen3Backend::print_ready_banner() const {
     std::fflush(stdout);
 }
 
+bool Qwen3Backend::load_loras(Qwen3Weights & w) {
+    w.lora.reset();
+    if (cfg_.loras.empty()) return true;
+    auto target_map = build_qwen3_lora_target_map(w);
+    auto loaded = std::make_shared<LoraWeights>();
+    std::string err;
+    const auto * expected = lora_digests_.empty() ? nullptr : &lora_digests_;
+    if (!load_lora_adapters(cfg_.loras, "qwen3", target_map, backend_, *loaded, err, expected)) {
+        set_last_error(err);
+        return false;
+    }
+    if (lora_digests_.empty()) {
+        lora_digests_ = loaded->content_digests;
+    }
+    w.lora = std::move(loaded);
+    return true;
+}
+
 // ── Park / unpark ──────────────────────────────────────────────────────
 
 bool Qwen3Backend::park(ParkTarget target) {
     if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
         if (!parked_) {
             // Free weights buffer to reclaim VRAM (keep cache)
+            w_.lora.reset();
             if (w_.buf) {
                 ggml_backend_buffer_free(w_.buf);
                 w_.buf = nullptr;
@@ -151,7 +177,13 @@ bool Qwen3Backend::unpark(ParkTarget target) {
                 std::fprintf(stderr, "[qwen3] unpark reload failed\n");
                 return false;
             }
-            w_ = w_new;
+            if (!load_loras(w_new)) {
+                std::fprintf(stderr, "[qwen3] unpark lora reload failed: %s\n", luce_last_error());
+                free_qwen3_model(w_new);
+                return false;
+            }
+            free_qwen3_model(w_);
+            w_ = std::move(w_new);
             parked_ = false;
             std::printf("[qwen3] target unparked\n");
             std::fflush(stdout);
@@ -178,15 +210,17 @@ bool Qwen3Backend::do_step(const float * embed, int n_tokens, int kv_start,
     const ggml_type half_type = w_.compute_type;
 
     // Allocate graph context
+    const size_t lora_extra = w_.lora ? w_.lora->total_pairs() * 4 : 0;
+    const size_t n_nodes = 4096 + lora_extra;
     ggml_init_params ip{};
-    ip.mem_size = ggml_tensor_overhead() * 1536
-                  + ggml_graph_overhead_custom(4096, false)
+    ip.mem_size = ggml_tensor_overhead() * (1536 + lora_extra)
+                  + ggml_graph_overhead_custom(n_nodes, false)
                   + 256 * 1024;
     ip.no_alloc = true;
     ggml_context * ctx = ggml_init(ip);
     if (!ctx) return false;
 
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4096, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, n_nodes, false);
 
     // Input: hidden state [hidden, n_tokens] f32
     ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, n_tokens);
@@ -217,9 +251,12 @@ bool Qwen3Backend::do_step(const float * embed, int n_tokens, int kv_start,
         normed = ggml_mul(ctx, normed, L.attn_norm);
 
         // Q/K/V projections
-        ggml_tensor * Q = ggml_mul_mat(ctx, L.wq, normed);  // [H*D, n_tokens]
-        ggml_tensor * K = ggml_mul_mat(ctx, L.wk, normed);  // [Hk*D, n_tokens]
-        ggml_tensor * V = ggml_mul_mat(ctx, L.wv, normed);  // [Hk*D, n_tokens]
+        ggml_tensor * Q = lora_apply(ctx, w_.lora.get(), L.wq, normed,
+                                     ggml_mul_mat(ctx, L.wq, normed));  // [H*D, n_tokens]
+        ggml_tensor * K = lora_apply(ctx, w_.lora.get(), L.wk, normed,
+                                     ggml_mul_mat(ctx, L.wk, normed));  // [Hk*D, n_tokens]
+        ggml_tensor * V = lora_apply(ctx, w_.lora.get(), L.wv, normed,
+                                     ggml_mul_mat(ctx, L.wv, normed));  // [Hk*D, n_tokens]
 
         // Reshape to [D, heads, n_tokens]
         Q = ggml_reshape_3d(ctx, Q, D, H, n_tokens);
@@ -286,17 +323,22 @@ bool Qwen3Backend::do_step(const float * embed, int n_tokens, int kv_start,
         ggml_tensor * attn_2d = ggml_reshape_2d(ctx, attn, (int64_t) H * D, n_tokens);
 
         // Output projection + residual
-        ggml_tensor * attn_out = ggml_mul_mat(ctx, L.wo, attn_2d);
+        ggml_tensor * attn_out = lora_apply(ctx, w_.lora.get(), L.wo, attn_2d,
+                                            ggml_mul_mat(ctx, L.wo, attn_2d));
         cur = ggml_add(ctx, cur, attn_out);
 
         // FFN: pre-norm → gate·up → down → residual
         ggml_tensor * ffn_in = ggml_rms_norm(ctx, cur, eps);
         ffn_in = ggml_mul(ctx, ffn_in, L.ffn_norm);
 
-        ggml_tensor * gate = ggml_mul_mat(ctx, L.ffn_gate, ffn_in);
+        ggml_tensor * gate = lora_apply(ctx, w_.lora.get(), L.ffn_gate, ffn_in,
+                                        ggml_mul_mat(ctx, L.ffn_gate, ffn_in));
         gate = ggml_silu(ctx, gate);
-        ggml_tensor * up = ggml_mul_mat(ctx, L.ffn_up, ffn_in);
-        ggml_tensor * ffn_out = ggml_mul_mat(ctx, L.ffn_down, ggml_mul(ctx, gate, up));
+        ggml_tensor * up = lora_apply(ctx, w_.lora.get(), L.ffn_up, ffn_in,
+                                      ggml_mul_mat(ctx, L.ffn_up, ffn_in));
+        ggml_tensor * gu = ggml_mul(ctx, gate, up);
+        ggml_tensor * ffn_out = lora_apply(ctx, w_.lora.get(), L.ffn_down, gu,
+                                           ggml_mul_mat(ctx, L.ffn_down, gu));
 
         cur = ggml_add(ctx, cur, ffn_out);
     }
@@ -312,7 +354,8 @@ bool Qwen3Backend::do_step(const float * embed, int n_tokens, int kv_start,
     }
     ggml_tensor * normed_out = ggml_rms_norm(ctx, last_hidden, eps);
     normed_out = ggml_mul(ctx, normed_out, w_.out_norm);
-    ggml_tensor * logits = ggml_mul_mat(ctx, w_.output, normed_out);
+    ggml_tensor * logits = lora_apply(ctx, w_.lora.get(), w_.output, normed_out,
+                                      ggml_mul_mat(ctx, w_.output, normed_out));
     ggml_set_output(logits);
     ggml_set_name(logits, "logits");
     ggml_build_forward_expand(gf, logits);

@@ -6,6 +6,7 @@
 #include "paged_attention_config.h"
 
 #include <climits>
+#include <cmath>
 
 namespace luce::common {
 
@@ -100,6 +101,36 @@ std::string check_feature_compatibility(
     }
     if (args.ple_path.has_value() && arch != "qwen4exp") {
         return "--ple is only supported for qwen4exp models";
+    }
+
+    // ── LoRA adapters × architecture / placement
+    // Failing fast ensures an operator-requested --lora adapter is never
+    // silently dropped on an unsupported architecture or split placement.
+    if (!args.loras.empty()) {
+        for (const LoraAdapterSpec & spec : args.loras) {
+            if (spec.path.empty()) {
+                return "--lora requires a non-empty adapter path";
+            }
+            if (!std::isfinite(spec.scale)) {
+                return "--lora-scale requires a finite float value";
+            }
+        }
+        if (!arch_supports_lora(arch, /*is_layer_split=*/false)) {
+            std::string supported;
+            for (const ArchCapabilities & caps : kArchCapabilities) {
+                if (caps.lora == FeatureSupport::Never) continue;
+                if (!supported.empty()) supported += ", ";
+                supported += caps.arch;
+            }
+            return "--lora is not supported on architecture '" + arch +
+                   "' (supported: " + supported + ")";
+        }
+        if (args.device.is_layer_split() ||
+            args.device.is_tensor_parallel() ||
+            args.remote_target_shard.enabled()) {
+            return "--lora currently requires a single local device "
+                   "(not layer-split, tensor-parallel, or remote target shard)";
+        }
     }
 
     // ── PFlash enablement × drafter model

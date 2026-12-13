@@ -1,4 +1,5 @@
 #include "../common/mmid_adaptive_k.h"
+#include "common/lora.h"
 #include "qwen35moe_ffn.h"
 
 #include "qwen35_ops.h"
@@ -18,7 +19,9 @@ Qwen35MoeRouterOutputs build_qwen35moe_router(
     const int n_expert = w.n_expert;
     const int n_used   = w.n_expert_used;
 
-    ggml_tensor * logits = apply_scale2(ctx, ggml_mul_mat(ctx, L.ffn_gate_inp, cur), L.ffn_gate_inp_s);
+    ggml_tensor * logits = lora_apply(
+        ctx, w.lora.get(), L.ffn_gate_inp, cur,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.ffn_gate_inp, cur), L.ffn_gate_inp_s));
     ggml_tensor * probs = nullptr;
     switch (w.expert_gating_func) {
         case 2:
@@ -187,10 +190,12 @@ ggml_tensor * build_qwen35moe_ffn(
     ggml_tensor * routed    = ggml_reshape_2d(ctx, moe_sum, n_embd, n_tokens);
 
     if (L.ffn_up_shexp && L.ffn_gate_shexp && L.ffn_down_shexp) {
-        ggml_tensor * sh_gate = apply_scale2(
-            ctx, ggml_mul_mat(ctx, L.ffn_gate_shexp, cur), L.ffn_gate_shexp_s);
-        ggml_tensor * sh_up = apply_scale2(
-            ctx, ggml_mul_mat(ctx, L.ffn_up_shexp, cur), L.ffn_up_shexp_s);
+        ggml_tensor * sh_gate = lora_apply(
+            ctx, w.lora.get(), L.ffn_gate_shexp, cur,
+            apply_scale2(ctx, ggml_mul_mat(ctx, L.ffn_gate_shexp, cur), L.ffn_gate_shexp_s));
+        ggml_tensor * sh_up = lora_apply(
+            ctx, w.lora.get(), L.ffn_up_shexp, cur,
+            apply_scale2(ctx, ggml_mul_mat(ctx, L.ffn_up_shexp, cur), L.ffn_up_shexp_s));
         ggml_tensor * sh_gu = nullptr;
         if (L.ffn_swiglu_clamp_shexp > 0.0f) {
             const float limit = L.ffn_swiglu_clamp_shexp;
@@ -201,12 +206,14 @@ ggml_tensor * build_qwen35moe_ffn(
         } else {
             sh_gu = ggml_swiglu_split(ctx, sh_gate, sh_up);
         }
-        ggml_tensor * shared = apply_scale2(
-            ctx, ggml_mul_mat(ctx, L.ffn_down_shexp, sh_gu), L.ffn_down_shexp_s);
+        ggml_tensor * shared = lora_apply(
+            ctx, w.lora.get(), L.ffn_down_shexp, sh_gu,
+            apply_scale2(ctx, ggml_mul_mat(ctx, L.ffn_down_shexp, sh_gu), L.ffn_down_shexp_s));
 
         if (L.ffn_gate_inp_shexp) {
-            ggml_tensor * shared_gate = apply_scale2(
-                ctx, ggml_mul_mat(ctx, L.ffn_gate_inp_shexp, cur), L.ffn_gate_inp_shexp_s);
+            ggml_tensor * shared_gate = lora_apply(
+                ctx, w.lora.get(), L.ffn_gate_inp_shexp, cur,
+                apply_scale2(ctx, ggml_mul_mat(ctx, L.ffn_gate_inp_shexp, cur), L.ffn_gate_inp_shexp_s));
             shared_gate = ggml_sigmoid(ctx, shared_gate);
             shared = ggml_mul(ctx, shared, shared_gate);
         }

@@ -8,8 +8,11 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "ggml.h"
+
+#include "common/lora_spec.h"
 
 #include "placement/draft_residency.h"
 #include "placement/placement_config.h"
@@ -57,6 +60,9 @@ struct BackendArgs {
 
     // Optional: standalone per-layer embedding (engram) table GGUF (qwen4exp only)
     std::optional<std::string> ple_path;
+
+    // Optional: GGUF LoRA adapters (--lora / --lora-scale).
+    std::vector<LoraAdapterSpec> loras;
 
     // Optional: vision projector .gguf (deepseek4 only)
     std::optional<std::string> mmproj_path;

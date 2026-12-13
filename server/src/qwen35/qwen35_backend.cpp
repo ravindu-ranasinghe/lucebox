@@ -2,6 +2,7 @@
 #include "qwen35_image_request.h"
 #include "qwen35/batching/qwen35_batch_engine.h"
 #include "common/chain_rollback_policy.h"
+#include "common/lora.h"
 #include "common/cuda_graph_overrides.h"
 #include "common/adaptive_spec_width.h"
 #include "common/spec_acceptance.h"
@@ -329,6 +330,11 @@ bool Qwen35Backend::init() {
         return false;
     }
     std::printf("[target] %s\n", luce_last_error());
+    if (!load_target_loras(target_backend_, w_)) {
+        std::fprintf(stderr, "target lora load: %s\n", luce_last_error());
+        free_target_weights(w_);
+        return false;
+    }
     if (!load_vision()) return false;
     if (cfg_.paged_attention &&
         (w_.n_embd_head_k != 256 || w_.n_embd_head_v != 256)) {
@@ -826,7 +832,10 @@ ModelBackend::Residency Qwen35Backend::residency() const {
         if (!m.cache.host) {
             bytes = m.cache.kv_bytes + m.cache.recurrent_bytes + m.cache.draft_feature_bytes + m.cache.other_bytes;
         }
-        if (!target_parked_) bytes += size(w_.buf);
+        if (!target_parked_) {
+            bytes += size(w_.buf);
+            if (w_.lora) bytes += w_.lora->buffer_bytes();
+        }
         if (!draft_parked_) bytes += size(dw_.buf);
     }
     r.bytes.push_back(bytes);
@@ -899,6 +908,25 @@ bool Qwen35Backend::reinstate(std::string & error) {
 
 bool Qwen35Backend::load_target_model(ggml_backend_t backend, TargetWeights & out) {
     return load_target_gguf(cfg_.target_path, backend, out);
+}
+
+bool Qwen35Backend::load_target_loras(ggml_backend_t backend, TargetWeights & out) {
+    out.lora.reset();
+    if (cfg_.loras.empty()) return true;
+    const std::string arch = out.is_moe ? "qwen35moe" : "qwen35";
+    auto target_map = build_qwen35_lora_target_map(out);
+    auto loaded = std::make_shared<LoraWeights>();
+    std::string err;
+    const auto * expected = lora_digests_.empty() ? nullptr : &lora_digests_;
+    if (!load_lora_adapters(cfg_.loras, arch, target_map, backend, *loaded, err, expected)) {
+        set_last_error(err);
+        return false;
+    }
+    if (lora_digests_.empty()) {
+        lora_digests_ = loaded->content_digests;
+    }
+    out.lora = std::move(loaded);
+    return true;
 }
 
 bool Qwen35Backend::run_ar_decode_path(int committed, ThinkingBudget & budget,
@@ -1151,6 +1179,11 @@ bool Qwen35Backend::unpark(ParkTarget target) {
     if (want_target_model && target_parked_) {
         if (!load_target_model(target_backend_, w_)) {
             std::fprintf(stderr, "[unpark] target: %s\n", luce_last_error());
+            return false;
+        }
+        if (!load_target_loras(target_backend_, w_)) {
+            std::fprintf(stderr, "[unpark] target lora: %s\n", luce_last_error());
+            free_target_weights(w_);
             return false;
         }
         if (!load_vision()) {
@@ -5024,7 +5057,8 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                 if (used_draft_kv && can_device_select &&
                     dflash2_select_chain_device(dflash2_selector_cache_, dw_, draft_backend_,
                                                 fused_selector_lm_head, draft_kv_.hidden_states,
-                                                select_q_len, last_tok, draft_tok)) {
+                                                select_q_len, last_tok, draft_tok,
+                                                w_.lora.get())) {
                     used_dspark = true;
                     v_len = std::max(1, (int)draft_tok.size());
                 } else {
